@@ -496,7 +496,7 @@ async function loadStats() {
       <div><span class="status-dot"></span>Graph loaded</div>
       <div><span class="stat-val">${(stats.total_nodes/1000).toFixed(0)}K</span> nodes</div>
       <div><span class="stat-val">${(stats.total_edges/1000).toFixed(0)}K</span> edges</div>
-      <div><span class="stat-val">${stats.player_names_indexed?.toLocaleString()}</span> players</div>
+      <div><span class="stat-val">${(stats.node_types?.Player ?? 0).toLocaleString()}</span> players</div>
     `;
   } catch (e) {
     document.getElementById("headerStats").innerHTML =

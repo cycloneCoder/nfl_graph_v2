@@ -429,11 +429,22 @@ def find_entities_in_question(question, indexes):
 _GLOBAL_GRAPH = None
 
 
-def extract_player_context(G, player_node, indexes, season_filter=None):
+_OFFENSIVE_RELS = ("PASSER", "RECEIVER", "RUSHER")
+_DEFENSIVE_RELS = ("SACKED_BY", "INTERCEPTED_BY", "FORCED_FUMBLE_BY",
+                   "QB_HIT_BY", "PASS_DEFENDED_BY")
+
+
+def extract_player_context(G, player_node, indexes, season_filter=None,
+                           team_filter=None):
     """Extract rich context about a player from the graph.
 
     Returns structured data about the player's plays, connections,
     injury history, and snap counts.
+
+    team_filter (abbreviation like "MIN"): when set, only counts plays where
+    the player was performing FOR that team — posteam==team for offensive
+    relations, defteam==team for defensive ones. Prevents stray phantom
+    PLAYED_FOR edges from leaking another team's stats.
     """
     data = G.nodes.get(player_node, {})
     context = {
@@ -486,14 +497,25 @@ def extract_player_context(G, player_node, indexes, season_filter=None):
         if season_filter and play_season not in season_filter:
             continue
 
-        # Skip plays nullified by accepted offensive penalties
-        # (penalty=1 and penalty_team = posteam means the offense committed
-        # a penalty that wiped out the play result)
-        if str(sdata.get("penalty", "0")) in ("1", "1.0"):
-            pen_team = sdata.get("penalty_team", "")
-            posteam = sdata.get("posteam", "")
-            if pen_team and posteam and pen_team == posteam:
-                continue  # offensive penalty — play result nullified
+        # Team filter: only count plays where the player was performing
+        # FOR the queried team. Defends against phantom PLAYED_FOR edges
+        # (e.g. a WR who forced a single fumble against another team).
+        if team_filter:
+            if rel in _OFFENSIVE_RELS:
+                if sdata.get("posteam", "") != team_filter:
+                    continue
+            elif rel in _DEFENSIVE_RELS:
+                if sdata.get("defteam", "") != team_filter:
+                    continue
+            else:
+                continue
+
+        # NOTE: no manual penalty filtering. nflverse PBP already adjusts
+        # the result columns (complete_pass, yards_gained, receiving_yards,
+        # passing_yards) for penalty outcomes. Targets are counted as the
+        # presence of a receiver_player_id on the play, which matches PFR's
+        # convention (defensive-penalty plays count as targets, throwaways
+        # / spikes / sacks do not because they have no receiver_player_id).
 
         if play_count >= MAX_CONTEXT_PLAYS:
             continue
@@ -758,7 +780,304 @@ def extract_injury_correlation_context(G, injured_player_node, affected_player_n
     return context
 
 
-def format_context_for_prompt(entities, G, indexes):
+_STAT_INTENT_KEYWORDS = (
+    "intercept", "sack", "fumble", "qb hit", "pass defend",
+    "rush", "carry", "carries", "running",
+    "receiv", "target", "catch", "reception",
+    "pass", "throw", "quarterback", "completion", "qb",
+    "yard", "touchdown", " td", "tackle", "pressure",
+    "led", "leader", "most", "best", "top", "league",
+)
+
+
+def _question_has_stat_intent(q_lower):
+    """True if the question looks like a stat leaderboard query."""
+    return any(w in q_lower for w in _STAT_INTENT_KEYWORDS)
+
+
+def _detect_query_intent(q_lower):
+    """Bucket the question into offensive/defensive categories."""
+    is_defensive = any(w in q_lower for w in [
+        "sack", "intercept", "fumble", "qb hit", "pass defend",
+        "defense", "defensive", "tackle", "pressure"
+    ])
+    is_rushing = any(w in q_lower for w in [
+        "rush", "running", "carry", "carries"
+    ])
+    is_receiving = any(w in q_lower for w in [
+        "receiv", "target", "catch", "reception", "route"
+    ])
+    is_passing = any(w in q_lower for w in [
+        "throw", "thrown", "quarterback", "completion", "passing"
+    ]) or (" qb" in q_lower and not is_defensive)
+    return is_defensive, is_rushing, is_receiving, is_passing
+
+
+def _pick_sort(q_lower, is_defensive, is_rushing, is_receiving, is_passing):
+    """Pick a sort key + label based on the specific stat the question asked about."""
+    if is_defensive:
+        if "sack" in q_lower:
+            return (lambda p: p["totals"].get("sacks", 0)), "sacks"
+        if "intercept" in q_lower:
+            return (lambda p: p["totals"].get("interceptions_forced", 0)), "interceptions"
+        if "fumble" in q_lower:
+            return (lambda p: p["totals"].get("forced_fumbles", 0)), "forced_fumbles"
+        if "qb hit" in q_lower or "pressure" in q_lower:
+            return (lambda p: p["totals"].get("qb_hits", 0)), "qb_hits"
+        return (lambda p: (p["totals"].get("sacks", 0)
+                           + p["totals"].get("interceptions_forced", 0)
+                           + p["totals"].get("forced_fumbles", 0)
+                           + p["totals"].get("qb_hits", 0))), "defensive_impact"
+    if is_rushing:
+        if "yard" in q_lower:
+            return (lambda p: p["totals"].get("rushing_yards", 0)), "rushing_yards"
+        if "td" in q_lower or "touchdown" in q_lower:
+            return (lambda p: p["totals"].get("rush_tds", 0)), "rush_tds"
+        if "carry" in q_lower or "carries" in q_lower or "attempt" in q_lower:
+            return (lambda p: p["totals"].get("rush_attempts", 0)), "rush_attempts"
+        return (lambda p: p["totals"].get("rushing_yards", 0)), "rushing_yards"
+    if is_receiving:
+        if "target" in q_lower:
+            return (lambda p: p["totals"].get("targets", 0)), "targets"
+        if "yard" in q_lower:
+            return (lambda p: p["totals"].get("receiving_yards", 0)), "receiving_yards"
+        if "td" in q_lower or "touchdown" in q_lower:
+            return (lambda p: p["totals"].get("receiving_tds", 0)), "receiving_tds"
+        return (lambda p: p["totals"].get("receptions", 0)), "receptions"
+    if is_passing:
+        if "yard" in q_lower:
+            return (lambda p: p["totals"].get("passing_yards", 0)), "passing_yards"
+        if "td" in q_lower or "touchdown" in q_lower:
+            return (lambda p: p["totals"].get("pass_tds", 0)), "pass_tds"
+        if "completion" in q_lower:
+            return (lambda p: p["totals"].get("completions", 0)), "completions"
+        return (lambda p: p["totals"].get("passing_yards", 0)), "passing_yards"
+    return (lambda p: sum(v for v in p["totals"].values()
+                          if isinstance(v, (int, float)))), "all_stats"
+
+
+def extract_team_context(G, team_node, indexes, season_filter=None, question_hint=""):
+    """Aggregate per-team stats for a team-only question like
+    'Who led the Vikings in targets in 2023?'
+
+    Walks PLAYED_FOR edges into the team node, then collects each such
+    player's stats with team_filter=team_abbr so phantom edges don't
+    contaminate the totals.
+    """
+    team_data = G.nodes.get(team_node, {})
+    team_name = team_data.get("name", team_data.get("abbreviation", team_node))
+    team_abbr = team_data.get("abbreviation", team_node.replace("TEAM:", ""))
+
+    target_seasons = set(season_filter) if season_filter else set()
+    if not target_seasons:
+        import re
+        years = re.findall(r'\b(20[12]\d)\b', question_hint)
+        if years:
+            target_seasons = {int(y) for y in years}
+
+    # Players who PLAYED_FOR this team in relevant seasons
+    player_nodes = []
+    for source, _, edata in G.in_edges(team_node, data=True):
+        if edata.get("relation") != "PLAYED_FOR":
+            continue
+        seasons_str = edata.get("seasons", "")
+        player_seasons = set()
+        if seasons_str:
+            for s in str(seasons_str).split(","):
+                try:
+                    player_seasons.add(int(float(s)))
+                except (ValueError, TypeError):
+                    pass
+        if target_seasons:
+            overlap = player_seasons & target_seasons
+            if overlap:
+                player_nodes.append((source, overlap))
+        else:
+            player_nodes.append((source, player_seasons))
+
+    q_lower = question_hint.lower()
+    is_def, is_rush, is_rec, is_pass = _detect_query_intent(q_lower)
+
+    player_stats = []
+    for player_node, active_seasons in player_nodes:
+        ctx = extract_player_context(
+            G, player_node, indexes,
+            season_filter=active_seasons if target_seasons else None,
+            team_filter=team_abbr,
+        )
+        totals = defaultdict(float)
+        for season_str, stats in ctx["stats"].items():
+            try:
+                s_int = int(season_str)
+            except ValueError:
+                continue
+            if target_seasons and s_int not in target_seasons:
+                continue
+            for k, v in stats.items():
+                totals[k] += v
+        if not totals:
+            continue
+
+        if is_def:
+            has_relevant = any(totals.get(k, 0) > 0 for k in [
+                "sacks", "interceptions_forced", "forced_fumbles",
+                "qb_hits", "passes_defended"])
+        elif is_rush:
+            has_relevant = totals.get("rush_attempts", 0) > 0
+        elif is_rec:
+            has_relevant = totals.get("targets", 0) > 0
+        elif is_pass:
+            has_relevant = totals.get("pass_attempts", 0) > 0
+        else:
+            has_relevant = True
+        if not has_relevant:
+            continue
+
+        player_stats.append({
+            "name": ctx["name"],
+            "position": ctx["position"],
+            "node_id": player_node,
+            "totals": dict(totals),
+        })
+
+    sort_key, sort_label = _pick_sort(q_lower, is_def, is_rush, is_rec, is_pass)
+    player_stats.sort(key=sort_key, reverse=True)
+    player_stats = player_stats[:25]
+
+    # Per-stat top-5 lists so the prompt explicitly answers "who led in X"
+    # for each relevant stat — prevents extrapolating leader-by-targets to
+    # leader-by-yards/TDs/etc.
+    if is_def:
+        leader_stats = ["sacks", "interceptions_forced", "forced_fumbles",
+                        "qb_hits", "passes_defended"]
+    elif is_rush:
+        leader_stats = ["rush_attempts", "rushing_yards", "rush_tds"]
+    elif is_rec:
+        leader_stats = ["targets", "receptions", "receiving_yards", "receiving_tds"]
+    elif is_pass:
+        leader_stats = ["pass_attempts", "completions", "passing_yards",
+                        "pass_tds", "interceptions"]
+    else:
+        leader_stats = []
+
+    leaderboards = {}
+    for stat in leader_stats:
+        ranked = [(p["name"], p["totals"].get(stat, 0)) for p in player_stats
+                  if p["totals"].get(stat, 0) > 0]
+        ranked.sort(key=lambda x: x[1], reverse=True)
+        if ranked:
+            leaderboards[stat] = ranked[:5]
+
+    return {
+        "team_name": team_name,
+        "team_abbr": team_abbr,
+        "seasons": sorted(target_seasons) if target_seasons else [],
+        "players": player_stats,
+        "sort_label": sort_label,
+        "leaderboards": leaderboards,
+    }
+
+
+def extract_league_context(G, indexes, season_filter=None, question_hint=""):
+    """League-wide leaderboards for questions with no specific team or player,
+    e.g. 'Who led the NFL in interceptions in 2023?'"""
+    q_lower = question_hint.lower()
+    is_def, is_rush, is_rec, is_pass = _detect_query_intent(q_lower)
+    if not (is_def or is_rush or is_rec or is_pass):
+        is_def = is_rush = is_rec = is_pass = True
+
+    target_seasons = set(season_filter) if season_filter else None
+    player_totals = defaultdict(lambda: defaultdict(float))
+
+    for play_node, pdata in G.nodes(data=True):
+        if pdata.get("type") != "Play":
+            continue
+        try:
+            play_season = int(pdata.get("season", 0))
+        except (ValueError, TypeError):
+            play_season = 0
+        if target_seasons and play_season not in target_seasons:
+            continue
+
+        complete = pdata.get("complete_pass") in ("1", 1, "1.0")
+        pass_td = pdata.get("pass_touchdown") in ("1", 1, "1.0")
+        rush_td = pdata.get("rush_touchdown") in ("1", 1, "1.0")
+
+        for _, player_node, edata in G.out_edges(play_node, data=True):
+            tdata = G.nodes.get(player_node, {})
+            if tdata.get("type") != "Player":
+                continue
+            rel = edata.get("relation", "")
+            totals = player_totals[player_node]
+            if rel == "RECEIVER":
+                totals["targets"] += 1
+                if complete:
+                    totals["receptions"] += 1
+                    totals["receiving_yards"] += _safe_float(pdata.get("yards_gained", 0))
+                if pass_td:
+                    totals["receiving_tds"] += 1
+            elif rel == "PASSER":
+                totals["pass_attempts"] += 1
+                totals["passing_yards"] += _safe_float(edata.get("passing_yards", 0))
+                if complete:
+                    totals["completions"] += 1
+                if pass_td:
+                    totals["pass_tds"] += 1
+            elif rel == "RUSHER":
+                totals["rush_attempts"] += 1
+                totals["rushing_yards"] += _safe_float(edata.get("rushing_yards", 0))
+                if rush_td:
+                    totals["rush_tds"] += 1
+            elif rel == "SACKED_BY":
+                totals["sacks"] += 1
+            elif rel == "INTERCEPTED_BY":
+                totals["interceptions"] += 1
+            elif rel == "FORCED_FUMBLE_BY":
+                totals["forced_fumbles"] += 1
+            elif rel == "QB_HIT_BY":
+                totals["qb_hits"] += 1
+            elif rel == "PASS_DEFENDED_BY":
+                totals["passes_defended"] += 1
+
+    leader_stats = []
+    if is_def:
+        leader_stats += ["interceptions", "sacks", "forced_fumbles",
+                         "qb_hits", "passes_defended"]
+    if is_rush:
+        leader_stats += ["rushing_yards", "rush_attempts", "rush_tds"]
+    if is_rec:
+        leader_stats += ["receiving_yards", "targets", "receptions", "receiving_tds"]
+    if is_pass:
+        leader_stats += ["passing_yards", "pass_attempts", "completions", "pass_tds"]
+
+    leaderboards = {}
+    for stat in leader_stats:
+        ranked = []
+        for player_node, totals in player_totals.items():
+            val = totals.get(stat, 0)
+            if val <= 0:
+                continue
+            pdata = G.nodes[player_node]
+            name = pdata.get("name", player_node)
+            pos = pdata.get("position", "")
+            teams = set()
+            for _, tn, edd in G.out_edges(player_node, data=True):
+                if edd.get("relation") == "PLAYED_FOR":
+                    abbr = G.nodes.get(tn, {}).get("abbreviation", "")
+                    if abbr:
+                        teams.add(abbr)
+            ranked.append((name, pos, val, "/".join(sorted(teams))))
+        ranked.sort(key=lambda x: x[2], reverse=True)
+        if ranked:
+            leaderboards[stat] = ranked[:10]
+
+    return {
+        "seasons": sorted(target_seasons) if target_seasons else [],
+        "leaderboards": leaderboards,
+    }
+
+
+def format_context_for_prompt(entities, G, indexes, question=""):
     """Format extracted context into a structured text block for the AI prompt."""
     sections = []
 
@@ -852,6 +1171,78 @@ def format_context_for_prompt(entities, G, indexes):
 
             sections.append("\n".join(parts))
 
+    # ── Team-level context (when a team is named with at most one player) ──
+    teams_in_question = entities.get("teams", [])
+    players_in_question = entities.get("players", [])
+
+    if teams_in_question and len(players_in_question) <= 1:
+        season_filter = entities.get("seasons") or None
+        for team_ent in teams_in_question:
+            team_node = team_ent.get("node_id", "")
+            if not team_node or team_node not in G:
+                continue
+            team_ctx = extract_team_context(G, team_node, indexes,
+                                             season_filter=season_filter,
+                                             question_hint=question)
+            if not team_ctx["players"]:
+                continue
+
+            season_label = (", ".join(str(s) for s in team_ctx["seasons"])
+                            if team_ctx["seasons"] else "2019-2023")
+            parts = [f"\n=== Team: {team_ctx['team_name']} ({team_ctx['team_abbr']}) — {season_label} ==="]
+            sort_label = team_ctx.get("sort_label", "")
+            if sort_label:
+                parts.append(f"Players ranked by: {sort_label} (descending)")
+
+            leaderboards = team_ctx.get("leaderboards", {})
+            if leaderboards:
+                parts.append("\n  Per-stat leaders (each stat ranked independently):")
+                for stat, ranked in leaderboards.items():
+                    entries = ", ".join(
+                        f"{name} ({int(v) if v == int(v) else round(v, 1)})"
+                        for name, v in ranked
+                    )
+                    parts.append(f"    Top {stat}: {entries}")
+
+            parts.append("\n  Full per-player stats:")
+            for rank, ps in enumerate(team_ctx["players"], 1):
+                stat_strs = []
+                for k, v in sorted(ps["totals"].items()):
+                    if v == 0:
+                        continue
+                    if isinstance(v, float) and v == int(v):
+                        stat_strs.append(f"{k}: {int(v)}")
+                    elif isinstance(v, float):
+                        stat_strs.append(f"{k}: {v:.1f}")
+                    else:
+                        stat_strs.append(f"{k}: {v}")
+                if stat_strs:
+                    parts.append(f"  {rank}. {ps['name']} ({ps['position']}): {', '.join(stat_strs)}")
+
+            sections.append("\n".join(parts))
+
+    # ── League-wide leaderboard (no team or player, but stat keywords) ──
+    if (not players_in_question and not teams_in_question
+            and _question_has_stat_intent(question.lower())):
+        season_filter = entities.get("seasons") or None
+        league_ctx = extract_league_context(G, indexes,
+                                             season_filter=season_filter,
+                                             question_hint=question)
+        if league_ctx["leaderboards"]:
+            season_label = (", ".join(str(s) for s in league_ctx["seasons"])
+                            if league_ctx["seasons"] else "2019-2023")
+            parts = [f"\n=== League-wide leaderboards — {season_label} ==="]
+            parts.append("Per-stat leaders across all 32 teams "
+                         "(each stat ranked independently):")
+            for stat, ranked in league_ctx["leaderboards"].items():
+                parts.append(f"\n  Top {stat}:")
+                for rank, (name, pos, val, team) in enumerate(ranked, 1):
+                    val_str = str(int(val)) if val == int(val) else f"{val:.1f}"
+                    team_str = f" — {team}" if team else ""
+                    pos_str = f" ({pos})" if pos else ""
+                    parts.append(f"    {rank}. {name}{pos_str}{team_str}: {val_str}")
+            sections.append("\n".join(parts))
+
     return "\n".join(sections)
 
 
@@ -883,16 +1274,24 @@ def query_with_context(question, G, indexes, api_key):
     # Find entities
     entities = find_entities_in_question(question, indexes)
 
-    if not entities["players"] and not entities["teams"]:
-        return "I couldn't identify any players or teams in your question. Try mentioning specific player names or team names."
+    # Bail out only when there's neither a matched entity nor any stat
+    # keyword — otherwise league-wide questions ("who led the NFL in
+    # interceptions in 2023?") would be rejected even though we can answer.
+    if (not entities["players"] and not entities["teams"]
+            and not _question_has_stat_intent(question.lower())):
+        return ("I couldn't identify any players, teams, or stat keywords in "
+                "your question. Try mentioning specific player names, team "
+                "names, or a stat like 'interceptions', 'targets', 'sacks'.")
 
     # Show resolved entities for debugging
     for p in entities["players"]:
         resolved = p.get("resolved_name", p.get("match", "?"))
-        print(f"  → Matched '{p['match']}' → {resolved} ({p['node_id']})")
+        print(f"  -> Matched '{p['match']}' -> {resolved} ({p['node_id']})")
+    for t in entities["teams"]:
+        print(f"  -> Matched team '{t['match']}' -> {t['abbr']}")
 
     # Extract context
-    context_text = format_context_for_prompt(entities, G, indexes)
+    context_text = format_context_for_prompt(entities, G, indexes, question=question)
 
     if not context_text.strip():
         return "I found the entities but couldn't extract meaningful context from the graph. The players or teams may not have enough data in the 2019-2023 regular season scope."
