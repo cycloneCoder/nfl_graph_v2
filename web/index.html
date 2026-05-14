@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NFL Knowledge Graph — Chatbot</title>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<style>
+  :root {
+    --dark: #1A1F36;
+    --mid: #2D3561;
+    --bg: #F4F6FB;
+    --accent: #E85D04;
+    --accent2: #0891B2;
+    --text: #1E293B;
+    --muted: #64748B;
+    --white: #FFFFFF;
+    --green: #059669;
+    --red: #DC2626;
+    --surface: #F8FAFC;
+    --border: #E2E8F0;
+    --user-bubble: #2D3561;
+    --bot-bubble: #FFFFFF;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body { height: 100%; }
+
+  body {
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ── Header ── */
+  header {
+    background: var(--dark);
+    padding: 14px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 3px solid var(--accent);
+    flex-shrink: 0;
+  }
+  header h1 {
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: 20px;
+    color: var(--white);
+    font-weight: 700;
+  }
+  header h1 span { color: var(--accent); }
+  .header-stats {
+    display: flex;
+    gap: 18px;
+    font-size: 12px;
+    color: #94A3B8;
+    align-items: center;
+  }
+  .header-stats .stat-val {
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .status-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    display: inline-block;
+    margin-right: 6px;
+    animation: pulse 2s infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+
+  /* ── Chat container ── */
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-width: 900px;
+    margin: 0 auto;
+    overflow: hidden;
+    min-height: 0;
+  }
+
+  .messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 24px 20px 12px;
+    scroll-behavior: smooth;
+  }
+
+  /* ── Empty state ── */
+  .empty-state {
+    text-align: center;
+    padding: 40px 20px;
+    color: var(--muted);
+  }
+  .empty-state h2 {
+    font-family: Georgia, serif;
+    font-size: 26px;
+    color: var(--text);
+    margin-bottom: 10px;
+  }
+  .empty-state p {
+    font-size: 14px;
+    max-width: 540px;
+    margin: 0 auto 28px;
+    line-height: 1.6;
+  }
+  .suggestions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 520px;
+    margin: 0 auto;
+  }
+  .suggestion {
+    padding: 12px 16px;
+    background: var(--white);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+    transition: all 0.15s;
+    text-align: left;
+  }
+  .suggestion:hover {
+    border-color: var(--accent2);
+    background: #F0FDFA;
+    transform: translateX(2px);
+  }
+
+  /* ── Message bubbles ── */
+  .msg {
+    margin-bottom: 18px;
+    display: flex;
+    flex-direction: column;
+    max-width: 85%;
+    animation: fadeIn 0.25s ease-out;
+  }
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .msg.user {
+    margin-left: auto;
+    align-items: flex-end;
+  }
+  .msg.bot {
+    margin-right: auto;
+    align-items: flex-start;
+  }
+  .msg-meta {
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+    padding: 0 6px;
+  }
+  .bubble {
+    padding: 12px 16px;
+    border-radius: 14px;
+    line-height: 1.55;
+    font-size: 14px;
+    word-wrap: break-word;
+  }
+  .msg.user .bubble {
+    background: var(--user-bubble);
+    color: var(--white);
+    border-bottom-right-radius: 4px;
+  }
+  .msg.bot .bubble {
+    background: var(--bot-bubble);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-bottom-left-radius: 4px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.04);
+  }
+
+  /* ── Markdown rendering inside bot bubbles ── */
+  .bubble-md p { margin: 0 0 8px; }
+  .bubble-md p:last-child { margin-bottom: 0; }
+  .bubble-md strong { color: var(--dark); }
+  .bubble-md em { color: var(--mid); }
+  .bubble-md ul, .bubble-md ol { margin: 6px 0 8px 20px; }
+  .bubble-md li { margin-bottom: 3px; }
+  .bubble-md h1, .bubble-md h2, .bubble-md h3, .bubble-md h4 {
+    margin: 12px 0 6px;
+    font-family: Georgia, serif;
+    color: var(--dark);
+  }
+  .bubble-md h1 { font-size: 18px; }
+  .bubble-md h2 { font-size: 16px; }
+  .bubble-md h3 { font-size: 15px; }
+  .bubble-md h4 { font-size: 14px; }
+  .bubble-md code {
+    background: var(--surface);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 13px;
+    font-family: 'SF Mono', Monaco, Consolas, monospace;
+    color: var(--accent);
+  }
+  .bubble-md pre {
+    background: var(--surface);
+    padding: 10px 12px;
+    border-radius: 6px;
+    overflow-x: auto;
+    margin: 8px 0;
+    border: 1px solid var(--border);
+  }
+  .bubble-md pre code {
+    background: transparent;
+    padding: 0;
+    color: var(--text);
+  }
+  .bubble-md table {
+    border-collapse: collapse;
+    margin: 10px 0;
+    font-size: 13px;
+    width: 100%;
+    background: var(--white);
+  }
+  .bubble-md thead th {
+    background: var(--dark);
+    color: var(--white);
+    text-align: left;
+    padding: 8px 10px;
+    font-weight: 600;
+  }
+  .bubble-md tbody td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .bubble-md tbody tr:nth-child(even) td {
+    background: var(--surface);
+  }
+  .bubble-md tbody tr:hover td {
+    background: #F0FDFA;
+  }
+  .bubble-md blockquote {
+    border-left: 3px solid var(--accent2);
+    padding: 4px 12px;
+    margin: 8px 0;
+    color: var(--muted);
+    background: var(--surface);
+    border-radius: 0 6px 6px 0;
+  }
+  .bubble-md a {
+    color: var(--accent2);
+    text-decoration: none;
+  }
+  .bubble-md a:hover { text-decoration: underline; }
+
+  /* ── Entity chips ── */
+  .entities-bar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .entity-chip {
+    padding: 3px 9px;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .entity-chip.player {
+    background: #FFF7ED;
+    color: #C2410C;
+    border: 1px solid #FDBA74;
+  }
+  .entity-chip.team {
+    background: #F0FDFA;
+    color: #0E7490;
+    border: 1px solid #67E8F9;
+  }
+
+  /* ── Compare mode: dual answer ── */
+  .answer-section {
+    margin-top: 12px;
+  }
+  .answer-section:first-child { margin-top: 0; }
+  .answer-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    margin-bottom: 6px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .answer-label.baseline {
+    background: #FEF2F2;
+    color: var(--red);
+  }
+  .answer-label.ckg {
+    background: #F0FDF4;
+    color: var(--green);
+  }
+  .answer-label .time {
+    font-weight: 400;
+    color: var(--muted);
+    font-size: 10px;
+  }
+  .answer-divider {
+    height: 1px;
+    background: var(--border);
+    margin: 14px 0;
+  }
+
+  /* ── Typing indicator ── */
+  .typing {
+    display: flex;
+    gap: 4px;
+    padding: 4px 0;
+  }
+  .typing span {
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: var(--muted);
+    animation: bounce 1.2s infinite ease-in-out;
+  }
+  .typing span:nth-child(2) { animation-delay: 0.15s; }
+  .typing span:nth-child(3) { animation-delay: 0.3s; }
+  @keyframes bounce {
+    0%, 60%, 100% { transform: translateY(0); opacity: 0.5; }
+    30% { transform: translateY(-4px); opacity: 1; }
+  }
+
+  /* ── Input area ── */
+  .input-area {
+    flex-shrink: 0;
+    padding: 12px 20px 18px;
+    background: var(--bg);
+    border-top: 1px solid var(--border);
+  }
+  .mode-row {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 8px;
+    align-items: center;
+  }
+  .mode-row span {
+    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-right: 4px;
+  }
+  .mode-btn {
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--white);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .mode-btn.active {
+    border-color: var(--accent2);
+    color: var(--accent2);
+    background: #F0FDFA;
+  }
+  .input-form {
+    display: flex;
+    gap: 8px;
+    background: var(--white);
+    border: 1.5px solid var(--border);
+    border-radius: 14px;
+    padding: 6px 6px 6px 14px;
+    transition: border-color 0.15s;
+  }
+  .input-form:focus-within {
+    border-color: var(--accent2);
+  }
+  .input-form input {
+    flex: 1;
+    border: none;
+    outline: none;
+    font-size: 14px;
+    font-family: inherit;
+    padding: 8px 0;
+    background: transparent;
+  }
+  .input-form input::placeholder { color: #CBD5E1; }
+  .send-btn {
+    width: 38px; height: 38px;
+    border: none;
+    border-radius: 10px;
+    background: var(--accent);
+    color: var(--white);
+    cursor: pointer;
+    transition: all 0.15s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .send-btn:hover:not(:disabled) { background: #D45303; }
+  .send-btn:disabled {
+    background: #CBD5E1;
+    cursor: not-allowed;
+  }
+  .send-btn svg { width: 18px; height: 18px; }
+
+  .err-bubble {
+    background: #FEF2F2;
+    color: var(--red);
+    border: 1px solid #FECACA;
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 13px;
+    margin-top: 8px;
+  }
+
+  /* ── Responsive ── */
+  @media (max-width: 720px) {
+    header { padding: 10px 14px; }
+    header h1 { font-size: 17px; }
+    .header-stats { display: none; }
+    .messages { padding: 16px 12px 8px; }
+    .input-area { padding: 10px 12px 14px; }
+    .msg { max-width: 95%; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1><span>NFL</span> Knowledge Graph</h1>
+  <div class="header-stats" id="headerStats">
+    <div><span class="status-dot"></span>Loading graph...</div>
+  </div>
+</header>
+
+<main>
+  <div class="messages" id="messages">
+    <div class="empty-state" id="emptyState">
+      <h2>Ask about the 2019–2023 NFL seasons</h2>
+      <p>Questions are answered using a knowledge graph built from nflverse play-by-play, injuries, participation, and snap-count data — so the answers are grounded in real plays, not training-data guesses.</p>
+      <div class="suggestions">
+        <div class="suggestion" onclick="useSuggestion(this)">Who led the Vikings in targets in 2023?</div>
+        <div class="suggestion" onclick="useSuggestion(this)">When Orlando Brown Jr. was out, what happened to Travis Kelce's targets?</div>
+        <div class="suggestion" onclick="useSuggestion(this)">How did Davante Adams' production change after leaving Green Bay?</div>
+        <div class="suggestion" onclick="useSuggestion(this)">Which receivers did Josh Allen throw to most in 2023?</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="input-area">
+    <div class="mode-row">
+      <span>Mode</span>
+      <button class="mode-btn active" data-mode="ckg" onclick="setMode('ckg')">CKG</button>
+      <button class="mode-btn" data-mode="compare" onclick="setMode('compare')">Side-by-side</button>
+      <button class="mode-btn" data-mode="baseline" onclick="setMode('baseline')">Baseline</button>
+    </div>
+    <form class="input-form" onsubmit="event.preventDefault(); submitQuery();">
+      <input type="text" id="questionInput"
+             placeholder="Ask anything about NFL 2019–2023…"
+             autocomplete="off" />
+      <button type="submit" class="send-btn" id="sendBtn" aria-label="Send">
+        <svg viewBox="0 0 24 24" fill="currentColor">
+          <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+        </svg>
+      </button>
+    </form>
+  </div>
+</main>
+
+<script>
+let currentMode = "ckg";
+let isLoading = false;
+
+if (typeof marked !== "undefined") {
+  marked.setOptions({ gfm: true, breaks: true });
+}
+
+async function loadStats() {
+  try {
+    const res = await fetch("/api/stats");
+    const stats = await res.json();
+    document.getElementById("headerStats").innerHTML = `
+      <div><span class="status-dot"></span>Graph loaded</div>
+      <div><span class="stat-val">${(stats.total_nodes/1000).toFixed(0)}K</span> nodes</div>
+      <div><span class="stat-val">${(stats.total_edges/1000).toFixed(0)}K</span> edges</div>
+      <div><span class="stat-val">${stats.player_names_indexed?.toLocaleString()}</span> players</div>
+    `;
+  } catch (e) {
+    document.getElementById("headerStats").innerHTML =
+      `<div style="color:#F87171;">Could not connect</div>`;
+  }
+}
+
+function setMode(mode) {
+  currentMode = mode;
+  document.querySelectorAll(".mode-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.mode === mode);
+  });
+}
+
+function useSuggestion(el) {
+  document.getElementById("questionInput").value = el.textContent;
+  submitQuery();
+}
+
+function clearEmptyState() {
+  const empty = document.getElementById("emptyState");
+  if (empty) empty.remove();
+}
+
+function scrollToBottom() {
+  const el = document.getElementById("messages");
+  el.scrollTop = el.scrollHeight;
+}
+
+function appendUserMessage(text) {
+  const messages = document.getElementById("messages");
+  const div = document.createElement("div");
+  div.className = "msg user";
+  div.innerHTML = `
+    <div class="bubble">${escapeHTML(text)}</div>
+  `;
+  messages.appendChild(div);
+  scrollToBottom();
+}
+
+function appendTypingMessage() {
+  const messages = document.getElementById("messages");
+  const div = document.createElement("div");
+  div.className = "msg bot";
+  div.id = "typingIndicator";
+  div.innerHTML = `
+    <div class="msg-meta">Querying graph…</div>
+    <div class="bubble">
+      <div class="typing"><span></span><span></span><span></span></div>
+    </div>
+  `;
+  messages.appendChild(div);
+  scrollToBottom();
+}
+
+function removeTypingMessage() {
+  const t = document.getElementById("typingIndicator");
+  if (t) t.remove();
+}
+
+function renderMarkdown(text) {
+  if (typeof marked !== "undefined") {
+    return marked.parse(text || "");
+  }
+  // Fallback: render plain text with line breaks
+  return escapeHTML(text || "").replace(/\n/g, "<br>");
+}
+
+function renderEntityChips(entities) {
+  if (!entities) return "";
+  const players = entities.players || [];
+  const teams = entities.teams || [];
+  if (!players.length && !teams.length) return "";
+
+  let html = '<div class="entities-bar">';
+  players.forEach(p => {
+    const name = p.resolved_name || p.match;
+    const pos = p.position ? ` (${p.position})` : "";
+    html += `<span class="entity-chip player">${escapeHTML(name)}${escapeHTML(pos)}</span>`;
+  });
+  teams.forEach(t => {
+    html += `<span class="entity-chip team">${escapeHTML(t.match)}</span>`;
+  });
+  html += '</div>';
+  return html;
+}
+
+function appendBotMessage(data) {
+  const messages = document.getElementById("messages");
+  const div = document.createElement("div");
+  div.className = "msg bot";
+
+  let body = renderEntityChips(data.entities);
+
+  // Determine layout: single answer vs compare
+  const hasCompare = data.baseline && data.ckg;
+
+  if (hasCompare) {
+    body += `
+      <div class="answer-section">
+        <div class="answer-label baseline">
+          Baseline (no graph)
+          <span class="time">${data.baseline.time_seconds || 0}s</span>
+        </div>
+        <div class="bubble-md">${renderMarkdown(data.baseline.answer)}</div>
+      </div>
+      <div class="answer-divider"></div>
+      <div class="answer-section">
+        <div class="answer-label ckg">
+          CKG-Enhanced (with graph)
+          <span class="time">${data.ckg.time_seconds || 0}s</span>
+        </div>
+        <div class="bubble-md">${renderMarkdown(data.ckg.answer)}</div>
+      </div>
+    `;
+  } else if (data.ckg) {
+    body += `<div class="bubble-md">${renderMarkdown(data.ckg.answer)}</div>`;
+  } else if (data.baseline) {
+    body += `
+      <div class="answer-label baseline">
+        Baseline (no graph)
+        <span class="time">${data.baseline.time_seconds || 0}s</span>
+      </div>
+      <div class="bubble-md">${renderMarkdown(data.baseline.answer)}</div>
+    `;
+  }
+
+  div.innerHTML = `<div class="bubble">${body}</div>`;
+  messages.appendChild(div);
+  scrollToBottom();
+}
+
+function appendErrorMessage(text) {
+  const messages = document.getElementById("messages");
+  const div = document.createElement("div");
+  div.className = "msg bot";
+  div.innerHTML = `<div class="err-bubble">${escapeHTML(text)}</div>`;
+  messages.appendChild(div);
+  scrollToBottom();
+}
+
+async function submitQuery() {
+  const input = document.getElementById("questionInput");
+  const question = input.value.trim();
+  if (!question || isLoading) return;
+
+  isLoading = true;
+  const btn = document.getElementById("sendBtn");
+  btn.disabled = true;
+
+  clearEmptyState();
+  appendUserMessage(question);
+  appendTypingMessage();
+  input.value = "";
+
+  try {
+    const res = await fetch("/api/query", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, mode: currentMode }),
+    });
+    const data = await res.json();
+    removeTypingMessage();
+
+    if (data.error) {
+      appendErrorMessage("Error: " + data.error);
+    } else {
+      appendBotMessage(data);
+    }
+  } catch (e) {
+    removeTypingMessage();
+    appendErrorMessage("Network error: " + e.message + ". Is the server running?");
+  } finally {
+    isLoading = false;
+    btn.disabled = false;
+    input.focus();
+  }
+}
+
+function escapeHTML(str) {
+  if (!str) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+document.getElementById("questionInput").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    submitQuery();
+  }
+});
+
+loadStats();
+document.getElementById("questionInput").focus();
+</script>
+
+</body>
+</html>
