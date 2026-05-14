@@ -18,3 +18,8 @@ Thumbs.db
 
 # Claude
 .claude/
+
+diagnose_v2.py
+penalty.py
+columns.py
+diagnostic.py
